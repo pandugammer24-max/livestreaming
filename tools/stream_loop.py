@@ -178,13 +178,14 @@ def prepare_horizontal_ready_mp4(src: Path, out_mp4: Path) -> Path:
     if w >= h and w in (1280, 1920) and codec == "h264" and acodec == "aac":
         print(f"[prep-horiz] Source is already horizontal H.264/AAC ({w}x{h}) — direct copy!")
         return src
-    print(f"[prep-horiz] Preparing 1280x720 (16:9) horizontal stream once...")
+    print(f"[prep-horiz] Preparing 1280x720 (16:9) horizontal stream once (lightweight 1200k CBR)...")
     vf = "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p"
-    return _encode_cbr_mp4(src, out_mp4, vf, "2500k", "5000k", bool(acodec))
+    return _encode_cbr_mp4(src, out_mp4, vf, "1200k", "2400k", bool(acodec))
 
 
-def stream_loop_rtmp(video_mp4: Path, stream_key: str, max_hours: float, label: str = "LIVE") -> None:
-    max_hours = max(0.05, min(5.85, max_hours))
+def stream_loop_rtmp(video_mp4: Path, stream_key: str, max_hours: float, label: str = "LIVE", local_mode: bool = False) -> None:
+    cap = 24.0 if local_mode else 5.85
+    max_hours = max(0.05, min(cap, max_hours))
     total_secs = int(max_hours * 3600)
     rtmp_url = f"rtmp://a.rtmp.youtube.com/live2/{stream_key}"
     start_ts = time.monotonic()
@@ -215,6 +216,7 @@ def stream_loop_rtmp(video_mp4: Path, stream_key: str, max_hours: float, label: 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--video-url", default="")
+    ap.add_argument("--local-file", default="")
     ap.add_argument("--hours", type=float, default=5.8)
     ap.add_argument("--layout", default="blur_pad_9_16")
     ap.add_argument("--resolution", default="720x1280")
@@ -222,25 +224,31 @@ def main() -> None:
 
     key = os.environ.get("YOUTUBE_STREAM_KEY", "").strip()
     if not key:
-        raise SystemExit("ERROR: YOUTUBE_STREAM_KEY secret missing in Repo Settings -> Secrets -> Actions.")
+        raise SystemExit("ERROR: YOUTUBE_STREAM_KEY missing.")
     horiz_key = os.environ.get("YOUTUBE_HORIZONTAL_KEY", "").strip()
 
     wdir = Path("stream_work")
     wdir.mkdir(parents=True, exist_ok=True)
-    src = resolve_input_video(args.video_url, wdir)
+    local_mode = bool(args.local_file.strip())
+    if local_mode:
+        src = Path(args.local_file.strip())
+        if not src.exists():
+            raise SystemExit(f"ERROR: Local file not found: {src}")
+    else:
+        src = resolve_input_video(args.video_url, wdir)
     ready_vert = prepare_rtmp_ready_mp4(src, wdir / "vertical_ready.mp4", args.layout, args.resolution)
 
     if horiz_key and horiz_key != key:
         ready_horiz = prepare_horizontal_ready_mp4(src, wdir / "horizontal_ready.mp4")
-        t_h = threading.Thread(target=stream_loop_rtmp, args=(ready_horiz, horiz_key, args.hours, "HORIZ"), daemon=False)
-        t_v = threading.Thread(target=stream_loop_rtmp, args=(ready_vert, key, args.hours, "VERT"), daemon=False)
+        t_h = threading.Thread(target=stream_loop_rtmp, args=(ready_horiz, horiz_key, args.hours, "HORIZ", local_mode), daemon=False)
+        t_v = threading.Thread(target=stream_loop_rtmp, args=(ready_vert, key, args.hours, "VERT", local_mode), daemon=False)
         t_h.start()
         time.sleep(3)
         t_v.start()
         t_h.join()
         t_v.join()
     else:
-        stream_loop_rtmp(ready_vert, key, args.hours, "LIVE")
+        stream_loop_rtmp(ready_vert, key, args.hours, "LIVE", local_mode)
 
 
 if __name__ == "__main__":
