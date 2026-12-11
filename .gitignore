@@ -2,3 +2,6 @@ stream_work/
 __pycache__/
 *.pyc
 vertical_ready*.mp4
+/*.mp4
+/*.mkv
+/*.mov

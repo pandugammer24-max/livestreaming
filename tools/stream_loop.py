@@ -93,11 +93,18 @@ def resolve_input_video(video_url: str, work_dir: Path) -> Path:
 
     media_dir = Path("media")
     if media_dir.exists():
-        for ext in ("*.mp4", "*.mkv", "*.mov"):
-            found = sorted(media_dir.glob(ext))
-            if found:
-                print(f"[source] Using repo video: {found[0]}")
-                return found[0]
+        found = sorted(
+            p for ext in ("*.mp4", "*.mkv", "*.mov") for p in media_dir.glob(ext)
+        )
+        if len(found) == 1:
+            print(f"[source] Using repo video: {found[0]}")
+            return found[0]
+        if len(found) > 1:
+            print(f"[source] Merging {len(found)} parts from media/ cleanly (-c copy)...")
+            lst = work_dir / "concat_parts.txt"
+            lst.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in found), encoding="utf-8")
+            subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(raw)], check=True)
+            return raw
     raise SystemExit("ERROR: Provide video_url (Google Drive / direct MP4 / Dropbox / Pixeldrain link) or upload an MP4 into media/.")
 
 
@@ -141,8 +148,8 @@ def prepare_rtmp_ready_mp4(src: Path, out_mp4: Path, layout: str, resolution: st
     bitrate = "4500k" if tw == 1080 else "3000k"
     bufsize = "9000k" if tw == 1080 else "6000k"
 
-    # Zero-lag fast path: already 9:16 H.264 + AAC -> stream directly without re-encoding
-    if layout == "already_vertical_copy" or (w > 0 and h > w and codec == "h264" and acodec == "aac" and w in (720, 1080)):
+    # Zero-lag fast path: already 9:16 H.264 + AAC (>=480p) -> stream directly without re-encoding
+    if layout == "already_vertical_copy" or (w >= 480 and h > w and codec == "h264" and acodec == "aac" and layout != "center_crop_9_16"):
         print(f"[prep] Input is already vertical H.264/AAC ({w}x{h}) — streaming with ZERO re-encode CPU lag!")
         return src
 
