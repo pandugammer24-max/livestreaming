@@ -1,0 +1,60 @@
+name: "Vertical 9:16 YouTube Live Stream"
+
+on:
+  workflow_dispatch:
+    inputs:
+      video_url:
+        description: "Direct MP4 link ya Google Drive share link (khali chhorein agar repo/media mein mp4 hai)"
+        required: false
+        default: ""
+        type: string
+      duration_hours:
+        description: "Stream duration in hours (max 5.8 hrs — GitHub hard cutoff 6.0 hrs hota hai)"
+        required: true
+        default: "5.8"
+        type: string
+      layout_mode:
+        description: "Video Layout (Vertical 9:16)"
+        required: true
+        default: "blur_pad_9_16"
+        type: choice
+        options:
+          - "blur_pad_9_16"
+          - "center_crop_9_16"
+          - "already_vertical_copy"
+      resolution:
+        description: "Vertical Resolution (720x1280 sabse smooth chalti hai bina CPU lag ke)"
+        required: true
+        default: "720x1280"
+        type: choice
+        options:
+          - "720x1280"
+          - "1080x1920"
+
+jobs:
+  live_stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python & FFmpeg
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg & gdown
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          pip install -q gdown
+
+      - name: Run Auto-Reconnecting 9:16 Vertical Stream
+        env:
+          YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
+        run: |
+          python tools/stream_loop.py \
+            --video-url "${{ inputs.video_url }}" \
+            --hours "${{ inputs.duration_hours }}" \
+            --layout "${{ inputs.layout_mode }}" \
+            --resolution "${{ inputs.resolution }}"
