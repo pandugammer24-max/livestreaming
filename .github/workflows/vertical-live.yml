@@ -52,6 +52,7 @@ jobs:
       - name: Run Auto-Reconnecting 9:16 Vertical Stream
         env:
           YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
+          YOUTUBE_HORIZONTAL_KEY: ${{ secrets.YOUTUBE_HORIZONTAL_KEY }}
         run: |
           python tools/stream_loop.py \
             --video-url "${{ inputs.video_url }}" \

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -112,6 +113,23 @@ def probe_video(path: Path) -> dict:
     return {"v": v, "a": a}
 
 
+def _encode_cbr_mp4(src: Path, out_mp4: Path, vf: str, bitrate: str, bufsize: str, has_audio: bool) -> Path:
+    cmd = ["ffmpeg", "-y", "-i", str(src)]
+    if not has_audio:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-shortest"]
+    cmd += [
+        "-vf", vf,
+        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+        "-b:v", bitrate, "-minrate", bitrate, "-maxrate", bitrate, "-bufsize", bufsize,
+        "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+        "-movflags", "+faststart",
+        str(out_mp4),
+    ]
+    subprocess.run(cmd, check=True)
+    return out_mp4
+
+
 def prepare_rtmp_ready_mp4(src: Path, out_mp4: Path, layout: str, resolution: str) -> Path:
     info = probe_video(src)
     v, a = info["v"], info["a"]
@@ -131,7 +149,7 @@ def prepare_rtmp_ready_mp4(src: Path, out_mp4: Path, layout: str, resolution: st
     if layout == "center_crop_9_16":
         vf = f"scale=-2:{th},crop={tw}:{th},fps=30,format=yuv420p"
     else:
-        # Clean Magnates/dark obsidian blurred vertical backdrop + crisp centered video
+        # Clean dark blurred vertical backdrop + crisp centered video
         vf = (
             f"split=2[bg][fg];"
             f"[bg]scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th},gblur=sigma=28,eq=brightness=-0.16[bg2];"
@@ -140,34 +158,36 @@ def prepare_rtmp_ready_mp4(src: Path, out_mp4: Path, layout: str, resolution: st
         )
 
     print(f"[prep] Converting {w}x{h} -> {tw}x{th} ({layout}) once for zero-lag loop streaming...")
-    cmd = ["ffmpeg", "-y", "-i", str(src)]
-    if not acodec:
-        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-shortest"]
-    cmd += [
-        "-vf", vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
-        "-b:v", bitrate, "-minrate", bitrate, "-maxrate", bitrate, "-bufsize", bufsize,
-        "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
-        "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
-        "-movflags", "+faststart",
-        str(out_mp4),
-    ]
-    subprocess.run(cmd, check=True)
-    return out_mp4
+    return _encode_cbr_mp4(src, out_mp4, vf, bitrate, bufsize, bool(acodec))
 
 
-def stream_loop_rtmp(video_mp4: Path, stream_key: str, max_hours: float) -> None:
+def prepare_horizontal_ready_mp4(src: Path, out_mp4: Path) -> Path:
+    info = probe_video(src)
+    v, a = info["v"], info["a"]
+    w = int(v.get("width", 0) or 0)
+    h = int(v.get("height", 0) or 0)
+    codec = str(v.get("codec_name", "")).lower()
+    acodec = str(a.get("codec_name", "")).lower()
+    if w >= h and w in (1280, 1920) and codec == "h264" and acodec == "aac":
+        print(f"[prep-horiz] Source is already horizontal H.264/AAC ({w}x{h}) — direct copy!")
+        return src
+    print(f"[prep-horiz] Preparing 1280x720 (16:9) horizontal stream once...")
+    vf = "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,fps=30,format=yuv420p"
+    return _encode_cbr_mp4(src, out_mp4, vf, "2500k", "5000k", bool(acodec))
+
+
+def stream_loop_rtmp(video_mp4: Path, stream_key: str, max_hours: float, label: str = "LIVE") -> None:
     max_hours = max(0.05, min(5.85, max_hours))
     total_secs = int(max_hours * 3600)
     rtmp_url = f"rtmp://a.rtmp.youtube.com/live2/{stream_key}"
     start_ts = time.monotonic()
 
-    print(f"[live] Starting zero-lag RTMP stream ({max_hours:.2f} hrs = {total_secs}s max)...")
+    print(f"[{label}] Starting zero-lag RTMP stream ({max_hours:.2f} hrs = {total_secs}s max)...")
     while True:
         elapsed = time.monotonic() - start_ts
         remaining = int(total_secs - elapsed)
         if remaining <= 10:
-            print("[live] Target stream duration reached cleanly. Stopping stream.")
+            print(f"[{label}] Target stream duration reached cleanly. Stopping stream.")
             break
 
         cmd = [
@@ -181,7 +201,7 @@ def stream_loop_rtmp(video_mp4: Path, stream_key: str, max_hours: float) -> None
         rc = subprocess.run(cmd).returncode
         if time.monotonic() - start_ts >= total_secs - 10:
             break
-        print(f"[live] Stream exited (code={rc}); reconnecting in 4s...")
+        print(f"[{label}] Stream exited (code={rc}); reconnecting in 4s...")
         time.sleep(4)
 
 
@@ -196,12 +216,24 @@ def main() -> None:
     key = os.environ.get("YOUTUBE_STREAM_KEY", "").strip()
     if not key:
         raise SystemExit("ERROR: YOUTUBE_STREAM_KEY secret missing in Repo Settings -> Secrets -> Actions.")
+    horiz_key = os.environ.get("YOUTUBE_HORIZONTAL_KEY", "").strip()
 
     wdir = Path("stream_work")
     wdir.mkdir(parents=True, exist_ok=True)
     src = resolve_input_video(args.video_url, wdir)
-    ready = prepare_rtmp_ready_mp4(src, wdir / "vertical_ready.mp4", args.layout, args.resolution)
-    stream_loop_rtmp(ready, key, args.hours)
+    ready_vert = prepare_rtmp_ready_mp4(src, wdir / "vertical_ready.mp4", args.layout, args.resolution)
+
+    if horiz_key and horiz_key != key:
+        ready_horiz = prepare_horizontal_ready_mp4(src, wdir / "horizontal_ready.mp4")
+        t_h = threading.Thread(target=stream_loop_rtmp, args=(ready_horiz, horiz_key, args.hours, "HORIZ"), daemon=False)
+        t_v = threading.Thread(target=stream_loop_rtmp, args=(ready_vert, key, args.hours, "VERT"), daemon=False)
+        t_h.start()
+        time.sleep(3)
+        t_v.start()
+        t_h.join()
+        t_v.join()
+    else:
+        stream_loop_rtmp(ready_vert, key, args.hours, "LIVE")
 
 
 if __name__ == "__main__":
