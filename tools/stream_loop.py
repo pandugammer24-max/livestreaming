@@ -53,8 +53,16 @@ def resolve_input_video(video_url: str, work_dir: Path) -> Path:
     if url:
         print("[download] Fetching video source...")
         if any(h in url for h in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com")):
+            if "/folders/" in url:
+                raise SystemExit("ERROR: Yeh Google Drive FOLDER link hai — single MP4 file par Share -> Copy link karein.")
+            import inspect
             import gdown
-            out = gdown.download(url, str(raw), quiet=False, fuzzy=True)
+            m = re.search(r"(?:/d/|[?&]id=)([a-zA-Z0-9_-]{15,})", url)
+            dl_gdrive = f"https://drive.google.com/uc?id={m.group(1)}" if m else url
+            kwargs = {"quiet": False}
+            if "fuzzy" in inspect.signature(gdown.download).parameters:
+                kwargs["fuzzy"] = True
+            out = gdown.download(dl_gdrive, str(raw), **kwargs)
             if not out or not Path(out).exists():
                 raise SystemExit("ERROR: Google Drive download failed. Make sure link access is 'Anyone with the link'.")
             _verify_playable_video(Path(out), "Google Drive URL")
