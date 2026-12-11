@@ -44,10 +44,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install FFmpeg & gdown
+      - name: Install FFmpeg, gdown & yt-dlp
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          pip install -q gdown
+          pip install -q gdown yt-dlp
 
       - name: Run Auto-Reconnecting 9:16 Vertical Stream
         env:

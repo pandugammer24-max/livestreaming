@@ -7,24 +7,79 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import time
-import urllib.request
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+
+def _normalize_share_url(url: str) -> str:
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if "dropbox.com" in host:
+        qs = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        qs["dl"] = "1"
+        return urlunparse(parsed._replace(query=urlencode(qs)))
+    if "pixeldrain.com" in host and parsed.path.startswith("/u/"):
+        fid = parsed.path.split("/u/", 1)[1].strip("/")
+        return f"https://pixeldrain.com/api/file/{fid}"
+    if "github.com" in host and "/blob/" in parsed.path:
+        qs = dict(parse_qsl(parsed.query, keep_blank_values=True))
+        qs["raw"] = "1"
+        return urlunparse(parsed._replace(query=urlencode(qs)))
+    return url
+
+
+def _verify_playable_video(path: Path, source_label: str) -> None:
+    if not path.exists() or path.stat().st_size < 1024:
+        raise SystemExit(f"ERROR: Downloaded file is empty or missing ({source_label}).")
+    head = path.read_bytes()[:512].lstrip().lower()
+    if head.startswith((b"<!doctype", b"<html", b"<head", b"<script", b"<?xml")):
+        snippet = path.read_text(errors="ignore")[:4000]
+        m = re.search(r"<title>(.*?)</title>", snippet, re.IGNORECASE | re.DOTALL)
+        title = re.sub(r"\s+", " ", m.group(1)).strip() if m else "HTML webpage"
+        size_mb = path.stat().st_size / (1024 * 1024)
+        raise SystemExit(
+            f"ERROR: '{source_label}' ne video MP4 nahi balke HTML webpage download kiya "
+            f"({size_mb:.2f} MB, title='{title}').\n"
+            "FIX: Direct MP4 link, Google Drive ('Anyone with the link'), Dropbox, Pixeldrain, ya GitHub Release link dein."
+        )
 
 
 def resolve_input_video(video_url: str, work_dir: Path) -> Path:
     raw = work_dir / "source_input.mp4"
     url = video_url.strip()
     if url:
-        print(f"[download] Fetching video source...")
-        if "drive.google.com" in url:
+        print("[download] Fetching video source...")
+        if any(h in url for h in ("drive.google.com", "docs.google.com", "drive.usercontent.google.com")):
             import gdown
             out = gdown.download(url, str(raw), quiet=False, fuzzy=True)
             if not out or not Path(out).exists():
                 raise SystemExit("ERROR: Google Drive download failed. Make sure link access is 'Anyone with the link'.")
+            _verify_playable_video(Path(out), "Google Drive URL")
             return Path(out)
-        subprocess.run(["curl", "-fL", "--retry", "3", "-o", str(raw), url], check=True)
+
+        if any(h in url for h in ("youtube.com", "youtu.be")):
+            res = subprocess.run([
+                "yt-dlp", "--no-playlist",
+                "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "--merge-output-format", "mp4",
+                "-o", str(raw), url,
+            ])
+            if res.returncode != 0 or not raw.exists():
+                raise SystemExit(
+                    "ERROR: YouTube link GitHub server par download nahi ho saka (YouTube datacenter IP block karta hai).\n"
+                    "FIX: Apne PC par maujood MP4 ko Google Drive ('Anyone with the link') ya GitHub Release par upload kar ke uska link dein."
+                )
+            _verify_playable_video(raw, "YouTube URL")
+            return raw
+
+        dl_url = _normalize_share_url(url)
+        if dl_url != url:
+            print(f"[download] Normalized share link -> {dl_url}")
+        subprocess.run(["curl", "-fL", "--retry", "3", "-A", "Mozilla/5.0", "-o", str(raw), dl_url], check=True)
+        _verify_playable_video(raw, dl_url)
         return raw
 
     media_dir = Path("media")
@@ -34,7 +89,7 @@ def resolve_input_video(video_url: str, work_dir: Path) -> Path:
             if found:
                 print(f"[source] Using repo video: {found[0]}")
                 return found[0]
-    raise SystemExit("ERROR: Provide video_url (Google Drive / direct MP4 link) or upload an MP4 into media/.")
+    raise SystemExit("ERROR: Provide video_url (Google Drive / direct MP4 / Dropbox / Pixeldrain link) or upload an MP4 into media/.")
 
 
 def probe_video(path: Path) -> dict:
@@ -77,8 +132,10 @@ def prepare_rtmp_ready_mp4(src: Path, out_mp4: Path, layout: str, resolution: st
         )
 
     print(f"[prep] Converting {w}x{h} -> {tw}x{th} ({layout}) once for zero-lag loop streaming...")
-    subprocess.run([
-        "ffmpeg", "-y", "-i", str(src),
+    cmd = ["ffmpeg", "-y", "-i", str(src)]
+    if not acodec:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000", "-shortest"]
+    cmd += [
         "-vf", vf,
         "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
         "-b:v", bitrate, "-minrate", bitrate, "-maxrate", bitrate, "-bufsize", bufsize,
@@ -86,7 +143,8 @@ def prepare_rtmp_ready_mp4(src: Path, out_mp4: Path, layout: str, resolution: st
         "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
         "-movflags", "+faststart",
         str(out_mp4),
-    ], check=True)
+    ]
+    subprocess.run(cmd, check=True)
     return out_mp4
 
 
